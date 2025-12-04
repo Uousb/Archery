@@ -1,6 +1,8 @@
 import datetime
 import logging
 import traceback
+import threading  # 新增
+import time       # 新增
 
 import simplejson as json
 from django.contrib.sessions.backends.db import SessionStore
@@ -14,6 +16,7 @@ from django.urls import reverse
 from django.conf import settings
 from common.config import SysConfig
 from common.utils.ding_api import get_ding_user_id
+from common.utils.feishu_api import update_user_feishu_openid  # 新增
 from sql.models import Users, ResourceGroup, TwoFactorAuthConfig
 
 logger = logging.getLogger("default")
@@ -62,17 +65,38 @@ class ArcheryAuth(object):
             user.save()
             return user
 
+    # 关键：确保 authenticate 是 ArcheryAuth 类的成员方法（缩进正确）
     def authenticate(self):
         username = self.request.POST.get("username")
         password = self.request.POST.get("password")
         # 确认用户是否已经存在
         try:
             user = Users.objects.get(username=username)
+            # 已存在用户：若未获取飞书 OpenID 且有有效邮箱，异步触发更新
+            if not user.feishu_open_id and hasattr(user, 'email') and user.email:
+                logger.info(f"用户[{username}]已存在但无飞书 OpenID，触发更新")
+                # 异步执行（避免阻塞登录）
+                threading.Thread(
+                    target=update_user_feishu_openid,
+                    args=(user.username, user.email.strip()),
+                    daemon=True
+                ).start()
         except Users.DoesNotExist:
             authenticated_user = self.challenge(username=username, password=password)
             if authenticated_user:
-                # ldap 首次登录逻辑
+                # ldap 首次登录逻辑：创建默认资源组/权限组
                 init_user(authenticated_user)
+                # 首次登录：异步+延迟更新飞书 OpenID
+                def async_update_feishu_openid():
+                    time.sleep(1)  # 延迟1秒，确保用户已创建
+                    user_email = getattr(authenticated_user, 'email', '').strip()
+                    if user_email and "@" in user_email:
+                        logger.info(f"LDAP 用户[{username}]首次登录，开始更新飞书 OpenID")
+                        update_user_feishu_openid(username, user_email)
+                    else:
+                        logger.warning(f"LDAP 用户[{username}]无有效邮箱，跳过飞书 OpenID 更新")
+
+                threading.Thread(target=async_update_feishu_openid, daemon=True).start()
                 return {"status": 0, "msg": "ok", "data": authenticated_user}
             else:
                 return {
@@ -80,15 +104,14 @@ class ArcheryAuth(object):
                     "msg": "用户名或密码错误，请重新输入！",
                     "data": "",
                 }
-        except:
+        except Exception as e:  # 明确捕获异常（避免裸 except）
             logger.error("验证用户密码时报错")
             logger.error(traceback.format_exc())
             return {"status": 1, "msg": f"服务异常，请联系管理员处理", "data": ""}
-        # 已存在用户, 验证是否在锁期间
-        # 读取配置文件
+
+        # 已存在用户, 验证是否在锁期间（原有逻辑不变）
         lock_count = int(self.sys_config.get("lock_cnt_threshold", 5))
         lock_time = int(self.sys_config.get("lock_time_threshold", 60 * 5))
-        # 验证是否在锁, 分了几个if 防止代码太长
         if user.failed_login_count and user.last_login_failed_at:
             if user.failed_login_count >= lock_count:
                 now = datetime.datetime.now()
@@ -102,14 +125,17 @@ class ArcheryAuth(object):
                         "data": "",
                     }
                 else:
-                    # 如果锁已超时, 重置失败次数
                     user.failed_login_count = 0
                     user.save()
+
+        # 验证密码（原有逻辑不变）
         authenticated_user = self.challenge(username=username, password=password)
         if authenticated_user:
             if not authenticated_user.last_login:
                 init_user(authenticated_user)
             return {"status": 0, "msg": "ok", "data": authenticated_user}
+
+        # 登录失败处理（原有逻辑不变）
         user.failed_login_count += 1
         user.last_login_failed_at = datetime.datetime.now()
         user.save()
@@ -120,6 +146,7 @@ class ArcheryAuth(object):
 def authenticate_entry(request):
     """接收http请求，然后把请求中的用户名密码传给ArcherAuth去验证"""
     new_auth = ArcheryAuth(request)
+    # 关键：确保调用的是类的 authenticate 方法（之前报错是因为该方法不存在）
     result = new_auth.authenticate()
     if result["status"] == 0:
         authenticated_user = result["data"]
@@ -152,9 +179,7 @@ def authenticate_entry(request):
                 # 未设置2fa直接登录
                 login(request, authenticated_user)
                 # 从钉钉获取该用户的 dingding_id，用于单独给他发消息
-                if SysConfig().get(
-                    "ding_to_person"
-                ) is True and "admin" not in request.POST.get("username"):
+                if SysConfig().get("ding_to_person") is True and "admin" not in request.POST.get("username"):
                     get_ding_user_id(request.POST.get("username"))
                 result = {"status": 0, "msg": "ok", "data": None}
 
